@@ -3,6 +3,7 @@ dist/
 .env
 aws_session.json
 src/data/completed.txt
+src/data/not-found.txt
 *.log
 error_*.png
 debug_*.png

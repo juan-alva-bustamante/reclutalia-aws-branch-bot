@@ -366,6 +366,30 @@ export class AWSBrowser {
     try {
       await this.navigateAndWait(branchesUrl, { timeout: 60_000 });
 
+      // Verificar si el repo existe — si no existe, AWS redirige a una página genérica
+      const currentUrl = this.pg.url();
+      logger.info(`[Branch] URL actual: ${currentUrl}`);
+
+      // Solo es not-found si AWS redirigió fuera de la página de branches del repo
+      // (ej: a /browse, o a la página principal de CodeCommit)
+      const isOnBranchesPage = currentUrl.includes(`/repositories/${repo}/`);
+      if (!isOnBranchesPage) {
+        // Confirmar con un heading visible que diga "Branches" — si no lo tiene, es not-found
+        const hasBranchesHeading = await this.pg.evaluate((repoName) => {
+          const headings = document.querySelectorAll("h1, h2, [class*='header'] span, [class*='title']");
+          for (const h of Array.from(headings)) {
+            const text = (h as HTMLElement).innerText?.trim() ?? "";
+            if (text.includes(repoName)) return true;
+          }
+          return false;
+        }, repo);
+
+        if (!hasBranchesHeading) {
+          logger.warn(`[Branch] ⚠️ Repo '${repo}' no encontrado — redirigido a: ${currentUrl}`);
+          return { repo, success: false, error: "REPO_NOT_FOUND" };
+        }
+      }
+
       // Click en botón "Create branch"
       const createBtn = await this.waitForButton("Create branch", 30_000);
       if (!createBtn) {
@@ -605,6 +629,7 @@ export class AWSBrowser {
   async fullBranchFlow(
     repos: string[],
     onCompleted?: (repo: string) => void,
+    onNotFound?: (repo: string) => void,
   ): Promise<BranchResult[]> {
     const results: BranchResult[] = [];
 
@@ -637,6 +662,9 @@ export class AWSBrowser {
         if (result.success) {
           logger.info(`✅ ${repo} — rama creada`);
           onCompleted?.(repo);
+        } else if (result.error === "REPO_NOT_FOUND") {
+          logger.warn(`🔍 ${repo} — repositorio no encontrado`);
+          onNotFound?.(repo);
         } else {
           logger.error(`❌ ${repo} — ${result.error}`);
         }

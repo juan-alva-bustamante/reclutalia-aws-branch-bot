@@ -25,6 +25,7 @@ export const config = {
   region: process.env.AWS_REGION ?? "us-east-1",
   reposFile: process.env.REPOS_FILE ?? "src/data/repos.txt",
   completedFile: process.env.COMPLETED_FILE ?? "src/data/completed.txt",
+  notFoundFile: process.env.NOT_FOUND_FILE ?? "src/data/not-found.txt",
   sessionFile: "aws_session.json",
   headless: process.env.HEADLESS === "true",
 } as const;
