@@ -1,0 +1,758 @@
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type Page,
+} from "playwright";
+import { existsSync } from "node:fs";
+import { config } from "../config.js";
+import { logger } from "../logger.js";
+import type { BranchResult } from "../types.js";
+
+const FEEDBACK_MODAL_SELECTORS = [
+  "div[role='dialog'] button:has-text('Cancel')",
+  "[class*='modal-footer'] button:has-text('Cancel')",
+  "div[aria-modal='true'] button:has-text('Cancel')",
+  "button[aria-label='Close feedback dialog']",
+  "div[role='dialog'] button[aria-label='Close']",
+];
+
+const SAFE_POPUP_SELECTORS = [
+  "#awsccc-cb-btn-accept",
+  "button[data-id='awsccc-accept-btn']",
+  "button[data-testid='whats-new-close']",
+  "[id*='notification'] button[aria-label='Close']",
+];
+
+/** Script inyectado para auto-cerrar el modal de Feedback de AWS */
+const AUTO_DISMISS_SCRIPT = `
+  const observer = new MutationObserver(() => {
+    const allElements = document.querySelectorAll('*');
+    for (const el of allElements) {
+      if (el.textContent?.trim() === 'Feedback for AWS Sign-in') {
+        const buttons = document.querySelectorAll('button');
+        for (const btn of buttons) {
+          if (btn.textContent?.trim() === 'Cancel' && btn.offsetParent !== null) {
+            const rect = btn.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) { btn.click(); return; }
+          }
+        }
+        const closeBtn = document.querySelector('[aria-label="Close"], [aria-label="close"]');
+        if (closeBtn instanceof HTMLElement) closeBtn.click();
+        break;
+      }
+    }
+  });
+  if (document.body) observer.observe(document.body, { childList: true, subtree: true });
+`;
+
+export class AWSBrowser {
+  private browser: Browser | null = null;
+  private context: BrowserContext | null = null;
+  private page: Page | null = null;
+
+  // ── Lifecycle ──────────────────────────────────────────────
+
+  async start(): Promise<void> {
+    this.browser = await chromium.launch({
+      headless: config.headless,
+      slowMo: 50,
+    });
+
+    this.context = existsSync(config.sessionFile)
+      ? await this.browser.newContext({ storageState: config.sessionFile })
+      : await this.browser.newContext();
+
+    this.page = await this.context.newPage();
+    await this.page.addInitScript(AUTO_DISMISS_SCRIPT);
+  }
+
+  async ensureStarted(): Promise<void> {
+    if (this.browser && this.page) return;
+    logger.info("🌐 Iniciando browser...");
+    await this.start();
+    logger.info("🌐 Browser iniciado ✅");
+  }
+
+  async close(): Promise<void> {
+    await this.browser?.close();
+    this.browser = null;
+    this.context = null;
+    this.page = null;
+  }
+
+  private get pg(): Page {
+    if (!this.page) throw new Error("Browser not started. Call start() first.");
+    return this.page;
+  }
+
+  // ── Popups & Modals ────────────────────────────────────────
+
+  private async dismissFeedbackModal(): Promise<void> {
+    try {
+      const title = this.pg.locator("text='Feedback for AWS Sign-in'");
+      if (!(await title.isVisible({ timeout: 1_000 }))) return;
+
+      logger.info("[AWS] Modal Feedback detectado, cerrando...");
+      for (const sel of FEEDBACK_MODAL_SELECTORS) {
+        try {
+          const btn = this.pg.locator(sel).first();
+          if (await btn.isVisible({ timeout: 1_000 })) {
+            await btn.click();
+            await this.sleep(500);
+            return;
+          }
+        } catch { /* next selector */ }
+      }
+      await this.pg.keyboard.press("Escape");
+      await this.sleep(500);
+    } catch { /* no modal */ }
+  }
+
+  private async skipExpiringPassword(): Promise<void> {
+    try {
+      const skipSelectors = [
+        "a:has-text('Skip and continue to sign in')",
+        "a:has-text('Skip')",
+        "button:has-text('Skip')",
+      ];
+      for (const sel of skipSelectors) {
+        try {
+          const link = this.pg.locator(sel).first();
+          if (await link.isVisible({ timeout: 3_000 })) {
+            await link.click();
+            logger.info("[AWS] 🔑 Pantalla 'Handle expiring password' saltada");
+            await this.pg.waitForLoadState("domcontentloaded", { timeout: 10_000 });
+            await this.sleep(2_000);
+            return;
+          }
+        } catch { /* next selector */ }
+      }
+    } catch { /* no expiring password screen */ }
+  }
+
+  private async dismissCookieModal(): Promise<void> {
+    try {
+      const cookieSelectors = [
+        "#awsccc-cb-btn-accept",
+        "button[data-id='awsccc-cb-btn-accept']",
+        "#awsccc-cb-content button:has-text('Accept')",
+        "[id*='awsccc'] button:has-text('Accept')",
+        "div[class*='cookie'] button:has-text('Accept')",
+      ];
+      for (const sel of cookieSelectors) {
+        try {
+          const btn = this.pg.locator(sel).first();
+          if (await btn.isVisible({ timeout: 1_000 })) {
+            await btn.click();
+            logger.info("[AWS] 🍪 Modal de cookies aceptado");
+            await this.sleep(500);
+            return;
+          }
+        } catch { /* next selector */ }
+      }
+    } catch { /* no cookie modal */ }
+  }
+
+  private async dismissPopups(): Promise<void> {
+    await this.dismissFeedbackModal();
+    await this.dismissCookieModal();
+    for (const sel of SAFE_POPUP_SELECTORS) {
+      try {
+        const btn = this.pg.locator(sel).first();
+        if (await btn.isVisible({ timeout: 500 })) {
+          await btn.click();
+          await this.sleep(300);
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
+  // ── Session ────────────────────────────────────────────────
+
+  private async saveSession(): Promise<void> {
+    await this.context?.storageState({ path: config.sessionFile });
+  }
+
+  private async isLoggedIn(): Promise<boolean> {
+    try {
+      await this.pg.goto("https://console.aws.amazon.com/console/home", {
+        waitUntil: "networkidle",
+        timeout: 15_000,
+      });
+      return !this.pg.url().includes("signin");
+    } catch {
+      return false;
+    }
+  }
+
+  // ── Login ──────────────────────────────────────────────────
+
+  async login(): Promise<boolean> {
+    const { loginUrl, accountId, username, password } = config.aws;
+    logger.info(`[AWS] Navegando a login: ${loginUrl}`);
+    await this.pg.goto(loginUrl, { waitUntil: "domcontentloaded" });
+    await this.sleep(1_000);
+    await this.dismissPopups();
+
+    // Account ID (si lo pide)
+    try {
+      const accountField = this.pg.locator("#account");
+      if (await accountField.isVisible({ timeout: 3_000 })) {
+        await accountField.fill(accountId);
+        await this.dismissPopups();
+        await this.pg.click("#next_button, [type='submit']");
+        await this.pg.waitForLoadState("domcontentloaded");
+        await this.sleep(1_000);
+        await this.dismissPopups();
+      }
+    } catch { /* no account field */ }
+
+    // Username
+    try {
+      await this.dismissPopups();
+      const userField = this.pg
+        .locator("#username, #resolving_input, input[name='username']")
+        .first();
+      await userField.waitFor({ timeout: 5_000 });
+      await userField.fill(username);
+      logger.info("[AWS] Usuario llenado ✅");
+    } catch (e) {
+      logger.error(`[AWS] Error llenando usuario: ${e}`);
+      return false;
+    }
+
+    // Password + Sign In
+    try {
+      await this.dismissPopups();
+      const passField = this.pg
+        .locator("#password, input[name='password'], input[type='password']")
+        .first();
+      await passField.waitFor({ timeout: 5_000 });
+      await passField.fill(password);
+      logger.info("[AWS] Contraseña llenada, haciendo Sign In...");
+      await this.dismissFeedbackModal();
+
+      const signinBtn = this.pg.locator("#signin_button");
+      if (await signinBtn.isVisible({ timeout: 2_000 })) {
+        await signinBtn.click();
+      } else {
+        await this.pg
+          .locator("form")
+          .evaluate((form: HTMLFormElement) => form.submit());
+      }
+      await this.pg.waitForLoadState("domcontentloaded");
+      await this.sleep(2_000);
+      await this.dismissFeedbackModal();
+    } catch (e) {
+      logger.error(`[AWS] Error llenando contraseña: ${e}`);
+      return false;
+    }
+
+    // MFA (manual)
+    await this.waitForManualMfa();
+    await this.skipExpiringPassword();
+    await this.dismissPopups();
+    await this.sleep(1_000);
+
+    const url = this.pg.url();
+    logger.info(`[AWS] URL post-login: ${url}`);
+
+    if (url.includes("console.aws.amazon.com") || url.includes("console.aws")) {
+      await this.saveSession();
+      await this.dismissCookieModal();
+      logger.info("[AWS] ✅ Login exitoso");
+      return true;
+    }
+    if (url.includes("signin.aws.amazon.com")) {
+      logger.error("[AWS] ❌ Login falló — sigue en página de login");
+      return false;
+    }
+    logger.warn(`[AWS] URL inesperada post-login: ${url} — asumiendo éxito`);
+    await this.saveSession();
+    await this.dismissCookieModal();
+    return true;
+  }
+
+  private async waitForManualMfa(): Promise<void> {
+    try {
+      await this.dismissPopups();
+      const mfaField = this.pg
+        .locator(
+          [
+            "#mfaCode",
+            "input[name='mfaCode']",
+            "input[placeholder*='MFA']",
+            "input[placeholder*='code']",
+            "input[autocomplete='one-time-code']",
+          ].join(", "),
+        )
+        .first();
+
+      if (!(await mfaField.isVisible({ timeout: 8_000 }))) return;
+
+      logger.info("[AWS] 🔐 Pantalla MFA detectada — ingresa tu código en el browser");
+      logger.info("[AWS] ⏳ Tienes 30 segundos...");
+
+      for (let remaining = 30; remaining > 0; remaining--) {
+        logger.info(`[AWS] ⏱ Esperando MFA... ${remaining}`);
+        await this.sleep(1_000);
+
+        const currentUrl = this.pg.url();
+        if (
+          currentUrl.includes("console.aws.amazon.com") ||
+          !currentUrl.toLowerCase().includes("mfa")
+        ) {
+          if (!(await mfaField.isVisible({ timeout: 500 }))) {
+            logger.info("[AWS] ✅ MFA ingresado — continuando");
+            break;
+          }
+        }
+      }
+
+      await this.pg.waitForLoadState("domcontentloaded");
+      await this.sleep(1_000);
+      await this.dismissFeedbackModal();
+    } catch (e) {
+      logger.warn(`[AWS] MFA no requerido o ya pasó: ${e}`);
+    }
+  }
+
+  // ── Role Switching ─────────────────────────────────────────
+
+  async switchRole(roleUrl: string, roleName: string): Promise<boolean> {
+    logger.info(`[AWS] Cambiando a rol: ${roleName}`);
+    try {
+      await this.navigateAndWait(roleUrl, { timeout: 30_000 });
+
+      const submitBtn = this.pg
+        .locator(
+          [
+            "#input_switchrole_button",
+            "button[type='submit']",
+            "input[type='submit']",
+            "button:has-text('Switch Role')",
+          ].join(", "),
+        )
+        .first();
+
+      await submitBtn.waitFor({ timeout: 8_000 });
+      await submitBtn.click();
+
+      try {
+        await this.pg.waitForLoadState("domcontentloaded", { timeout: 15_000 });
+      } catch { /* timeout ok */ }
+      await this.waitForAwsLoaders(15_000);
+      await this.waitForDomStable();
+
+      logger.info(`[AWS] Rol ${roleName} activado ✅`);
+      return true;
+    } catch (e) {
+      logger.error(`[AWS] Error cambiando a rol ${roleName}: ${e}`);
+      return false;
+    }
+  }
+
+  // ── Create Branch ──────────────────────────────────────────
+
+  async createBranch(repo: string): Promise<BranchResult> {
+    const { name: branchName, from: branchFrom } = config.branch;
+    const branchesUrl =
+      `https://${config.region}.console.aws.amazon.com/codesuite/codecommit/repositories/${repo}/branches?region=${config.region}`;
+
+    logger.info(`[Branch] 📦 Repo: ${repo}`);
+    logger.info(`[Branch] Navegando a: ${branchesUrl}`);
+
+    try {
+      await this.navigateAndWait(branchesUrl, { timeout: 60_000 });
+
+      // Click en botón "Create branch"
+      const createBtn = await this.waitForButton("Create branch", 30_000);
+      if (!createBtn) {
+        // Playwright fallback
+        const btn = this.pg.locator("button:has-text('Create branch')").first();
+        if (await btn.isVisible({ timeout: 5_000 })) {
+          await btn.click();
+        } else {
+          throw new Error("Botón 'Create branch' no encontrado");
+        }
+      }
+
+      await this.sleep(2_000);
+      await this.waitForDomStable();
+
+      // Llenar Branch name
+      logger.info(`[Branch] Llenando nombre: ${branchName}`);
+      const nameInput = this.pg.locator(
+        "input[placeholder='Enter a branch name'], " +
+        "div[role='dialog'] input[type='text']"
+      ).first();
+      await nameInput.waitFor({ state: "visible", timeout: 10_000 });
+      await nameInput.click();
+      await nameInput.fill(branchName);
+      await this.sleep(500);
+
+      // Seleccionar "Branch from" → abrir dropdown y seleccionar la rama
+      logger.info(`[Branch] Seleccionando branch from: ${branchFrom}`);
+      await this.selectBranchFrom(branchFrom);
+      await this.sleep(1_000);
+
+      // Click en botón "Create branch" del modal
+      logger.info("[Branch] Confirmando creación...");
+      const confirmClicked = await this.pg.evaluate(() => {
+        const dialogs = document.querySelectorAll("div[role='dialog'], div[class*='modal']");
+        for (const dialog of Array.from(dialogs)) {
+          const buttons = dialog.querySelectorAll("button");
+          for (const btn of Array.from(buttons)) {
+            const text = (btn.innerText || btn.textContent || "").trim().toLowerCase();
+            if (text === "create branch" && btn.offsetParent !== null && !btn.disabled) {
+              btn.click();
+              return true;
+            }
+          }
+        }
+        return false;
+      });
+
+      if (!confirmClicked) {
+        // Fallback: buscar el botón primary dentro del dialog
+        const confirmBtn = this.pg.locator(
+          "div[role='dialog'] button:has-text('Create branch'), " +
+          "footer button:has-text('Create branch'), " +
+          "button.awsui-button-variant-primary:has-text('Create')"
+        ).first();
+        if (await confirmBtn.isVisible({ timeout: 5_000 })) {
+          await confirmBtn.click();
+        } else {
+          throw new Error("Botón confirmar 'Create branch' no encontrado en modal");
+        }
+      }
+
+      await this.sleep(3_000);
+      await this.waitForAwsLoaders(15_000);
+      await this.waitForDomStable();
+
+      logger.info(`[Branch] ✅ Rama '${branchName}' creada en repo '${repo}'`);
+      return { repo, success: true };
+    } catch (e) {
+      const errorMsg = String(e);
+      logger.error(`[Branch] ❌ Error creando rama en '${repo}': ${errorMsg}`);
+      try {
+        await this.pg.screenshot({ path: `error_branch_${repo}.png` });
+      } catch { /* ignore */ }
+      return { repo, success: false, error: errorMsg };
+    }
+  }
+
+  private async selectBranchFrom(branchName: string): Promise<void> {
+    // Paso 1: Abrir el dropdown de "Branch from" (Cloudscape Select component)
+    logger.info("[Branch] Abriendo dropdown 'Branch from'...");
+
+    // Intentar abrir el dropdown con múltiples estrategias
+    let dropdownOpened = false;
+
+    // Estrategia 1: Buscar el trigger del select de Cloudscape dentro del dialog
+    const dropdownSelectors = [
+      // Cloudscape Select trigger button
+      "div[role='dialog'] [class*='awsui_trigger'] button",
+      "div[role='dialog'] [class*='awsui_trigger']",
+      "div[role='dialog'] [class*='Select'] [class*='trigger']",
+      "div[role='dialog'] [class*='select'] [class*='trigger']",
+      // Generic AWSUI select
+      "div[role='dialog'] button[aria-haspopup='listbox']",
+      "div[role='dialog'] [role='combobox']",
+      // Cloudscape ButtonDropdown / Select
+      "div[role='dialog'] [class*='awsui_button-trigger']",
+      "div[role='dialog'] [class*='awsui_select'] button",
+    ];
+
+    for (const sel of dropdownSelectors) {
+      try {
+        const el = this.pg.locator(sel).first();
+        if (await el.isVisible({ timeout: 2_000 })) {
+          await el.click();
+          await this.sleep(1_500);
+          // Verificar si se abrió un listbox
+          const listboxVisible = await this.pg.locator("[role='listbox']").first().isVisible({ timeout: 2_000 });
+          if (listboxVisible) {
+            logger.info(`[Branch] ✅ Dropdown abierto con: ${sel}`);
+            dropdownOpened = true;
+            break;
+          }
+        }
+      } catch { /* next */ }
+    }
+
+    // Estrategia 2: Evaluate JS para encontrar y clickear el trigger
+    if (!dropdownOpened) {
+      logger.info("[Branch] Intentando abrir dropdown via JS...");
+      dropdownOpened = await this.pg.evaluate(() => {
+        const dialog = document.querySelector("div[role='dialog']");
+        if (!dialog) return false;
+
+        // Buscar elementos que parezcan un select/dropdown trigger
+        const candidates = dialog.querySelectorAll(
+          "button, [role='combobox'], [class*='trigger'], [class*='Trigger'], [class*='select'] > div"
+        );
+        for (const el of Array.from(candidates)) {
+          const text = (el as HTMLElement).innerText?.trim().toLowerCase() ?? "";
+          // Ignorar botones de acción (Create branch, Cancel)
+          if (text === "create branch" || text === "cancel") continue;
+          // Buscar el que tenga aria-haspopup o parezca un dropdown
+          if (
+            el.getAttribute("aria-haspopup") ||
+            el.className.includes("trigger") ||
+            el.className.includes("Trigger") ||
+            el.className.includes("select")
+          ) {
+            (el as HTMLElement).click();
+            return true;
+          }
+        }
+        return false;
+      });
+
+      if (dropdownOpened) {
+        await this.sleep(1_500);
+        logger.info("[Branch] ✅ Dropdown abierto via JS");
+      }
+    }
+
+    if (!dropdownOpened) {
+      logger.warn("[Branch] ⚠️ No se pudo abrir el dropdown, intentando con Tab...");
+      // Último recurso: desde el input de branch name, Tab para llegar al dropdown y Enter para abrirlo
+      await this.pg.keyboard.press("Tab");
+      await this.sleep(500);
+      await this.pg.keyboard.press("Enter");
+      await this.sleep(1_500);
+    }
+
+    // Paso 2: Filtrar y seleccionar la rama
+    logger.info(`[Branch] Buscando rama '${branchName}' en el dropdown...`);
+
+    // Intentar usar el input de filtro si existe
+    try {
+      const filterInput = this.pg.locator(
+        "input[placeholder*='filter' i], input[placeholder*='Filter'], " +
+        "input[placeholder*='Type to filter'], input[type='search'], " +
+        "[role='listbox'] input, [class*='awsui_filter'] input"
+      ).first();
+      if (await filterInput.isVisible({ timeout: 3_000 })) {
+        await filterInput.click();
+        await filterInput.fill(branchName);
+        logger.info(`[Branch] Filtro aplicado: '${branchName}'`);
+        await this.sleep(1_500);
+      }
+    } catch { /* no filter input */ }
+
+    // Paso 3: Clickear la opción de la rama
+    let selected = false;
+
+    // Intentar con Playwright locators
+    const optionSelectors = [
+      `[role='option']:has-text('${branchName}')`,
+      `[role='listbox'] [class*='option']:has-text('${branchName}')`,
+      `li:has-text('${branchName}')`,
+      `[class*='awsui_option']:has-text('${branchName}')`,
+    ];
+
+    for (const sel of optionSelectors) {
+      try {
+        const option = this.pg.locator(sel).first();
+        if (await option.isVisible({ timeout: 3_000 })) {
+          await option.click();
+          selected = true;
+          logger.info(`[Branch] ✅ Rama '${branchName}' seleccionada con: ${sel}`);
+          break;
+        }
+      } catch { /* next */ }
+    }
+
+    // Fallback: evaluate JS
+    if (!selected) {
+      selected = await this.pg.evaluate((name) => {
+        const nameLower = name.toLowerCase();
+        // Buscar en opciones del listbox
+        const options = document.querySelectorAll(
+          "[role='option'], [role='listbox'] li, [role='listbox'] div[class*='option'], " +
+          "[class*='awsui_option'], [class*='awsui_selectable-item']"
+        );
+        for (const opt of Array.from(options)) {
+          const text = (opt as HTMLElement).innerText?.trim().toLowerCase() ?? "";
+          if (text === nameLower || text.startsWith(nameLower)) {
+            (opt as HTMLElement).click();
+            return true;
+          }
+        }
+        return false;
+      }, branchName);
+
+      if (selected) {
+        logger.info(`[Branch] ✅ Rama '${branchName}' seleccionada via JS`);
+      }
+    }
+
+    if (!selected) {
+      logger.warn(`[Branch] ⚠️ No se pudo seleccionar rama '${branchName}' del dropdown`);
+      await this.pg.screenshot({ path: `error_select_branch_${Date.now()}.png` });
+    }
+
+    await this.sleep(500);
+  }
+
+  // ── Full Branch Creation Flow ──────────────────────────────
+
+  async fullBranchFlow(
+    repos: string[],
+    onCompleted?: (repo: string) => void,
+  ): Promise<BranchResult[]> {
+    const results: BranchResult[] = [];
+
+    try {
+      await this.ensureStarted();
+
+      // 1. Login
+      if (!(await this.isLoggedIn())) {
+        if (!(await this.login())) {
+          throw new Error("No se pudo hacer login en AWS");
+        }
+      }
+      logger.info("✅ Login en AWS");
+
+      // 2. Switch a Manager
+      if (!(await this.switchRole(config.roles.manager, "devops/Manager"))) {
+        throw new Error("Falló switch a devops/Manager");
+      }
+      logger.info("✅ Rol devops/Manager activado");
+
+      // 3. Crear rama en cada repo
+      for (const repo of repos) {
+        logger.info(`\n${"═".repeat(60)}`);
+        logger.info(`📦 Procesando repo ${repos.indexOf(repo) + 1}/${repos.length}: ${repo}`);
+        logger.info("═".repeat(60));
+
+        const result = await this.createBranch(repo);
+        results.push(result);
+
+        if (result.success) {
+          logger.info(`✅ ${repo} — rama creada`);
+          onCompleted?.(repo);
+        } else {
+          logger.error(`❌ ${repo} — ${result.error}`);
+        }
+      }
+    } catch (e) {
+      logger.error(`Error en flujo: ${e}`);
+    }
+
+    return results;
+  }
+
+  // ── Navigation ───────────────────────────────────────────
+
+  private async waitForButton(
+    buttonText: string,
+    timeout = 30_000,
+  ): Promise<string | null> {
+    const deadline = Date.now() + timeout;
+    const textLower = buttonText.toLowerCase();
+
+    logger.info(`[AWS] ⏳ Esperando botón '${buttonText}'...`);
+
+    while (Date.now() < deadline) {
+      const result = await this.pg.evaluate((textLower) => {
+        const excludeAncestors = [
+          "nav", "header", "[id*='nav']", "[id*='menu']",
+          "[role='navigation']", "[role='menu']", "[role='menubar']",
+          "[class*='navbar']", "[class*='header']", "[id*='awsc-']",
+        ].join(", ");
+
+        const buttons = Array.from(document.querySelectorAll("button"));
+        for (const btn of buttons) {
+          if (btn.closest(excludeAncestors)) continue;
+          const text = (btn.innerText || btn.textContent || "").trim();
+          const textLc = text.toLowerCase();
+          if (textLc === textLower && btn.offsetParent !== null && !btn.disabled) {
+            btn.scrollIntoView({ behavior: "instant", block: "center" });
+            btn.click();
+            return text;
+          }
+        }
+        return null;
+      }, textLower);
+
+      if (result) return result;
+      await this.sleep(2_000);
+    }
+    return null;
+  }
+
+  private async navigateAndWait(
+    url: string,
+    opts?: { timeout?: number },
+  ): Promise<void> {
+    const timeout = opts?.timeout ?? 60_000;
+    logger.info(`[AWS] Navegando a: ${url}`);
+
+    await this.pg.goto(url, { waitUntil: "domcontentloaded", timeout });
+    await this.waitForAwsLoaders(timeout);
+    await this.waitForDomStable();
+    await this.dismissPopups();
+    logger.info("[AWS] ✅ Página cargada completamente");
+  }
+
+  private async waitForAwsLoaders(timeout: number): Promise<void> {
+    const loaderSelectors = [
+      "[class*='loading']", "[class*='spinner']", "[class*='Spinner']",
+      "awsui-spinner", "[data-testid='loading']", ".awsui-spinner",
+      "[class*='awsui'][class*='loading']",
+    ];
+    const deadline = Date.now() + timeout;
+
+    for (const sel of loaderSelectors) {
+      while (Date.now() < deadline) {
+        try {
+          const visible = await this.pg.locator(sel).first().isVisible({ timeout: 500 });
+          if (!visible) break;
+          logger.info(`[AWS] ⏳ Esperando loader: ${sel}`);
+          await this.sleep(500);
+        } catch { break; }
+      }
+    }
+  }
+
+  private async waitForDomStable(stableMs = 1_000, timeout = 15_000): Promise<void> {
+    try {
+      await this.pg.evaluate(
+        ({ stableMs, timeout }) =>
+          new Promise<void>((resolve) => {
+            let timer: ReturnType<typeof setTimeout>;
+            const maxTimer = setTimeout(resolve, timeout);
+            const observer = new MutationObserver(() => {
+              clearTimeout(timer);
+              timer = setTimeout(() => {
+                observer.disconnect();
+                clearTimeout(maxTimer);
+                resolve();
+              }, stableMs);
+            });
+            observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+            timer = setTimeout(() => {
+              observer.disconnect();
+              clearTimeout(maxTimer);
+              resolve();
+            }, stableMs);
+          }),
+        { stableMs, timeout },
+      );
+    } catch {
+      await this.sleep(stableMs);
+    }
+  }
+
+  // ── Helpers ────────────────────────────────────────────────
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+}

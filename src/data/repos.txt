@@ -1,0 +1,1 @@
+reclutalia-ws-ts-send-envelope-contract

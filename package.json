@@ -1,0 +1,31 @@
+{
+  "name": "reclutalia-aws-branch-creator",
+  "version": "1.0.0",
+  "description": "Script para crear ramas en repositorios de AWS CodeCommit automáticamente",
+  "main": "dist/main.js",
+  "scripts": {
+    "validate": "npx tsc --noEmit",
+    "build": "tsc",
+    "start": "npm run build && node dist/main.js",
+    "dev": "tsx src/main.ts",
+    "lint": "eslint src/",
+    "postinstall": "npx playwright install chromium"
+  },
+  "keywords": [
+    "aws",
+    "codecommit",
+    "branch",
+    "automation"
+  ],
+  "license": "PRIVATE",
+  "dependencies": {
+    "dotenv": "16.6.1",
+    "playwright": "1.59.1",
+    "winston": "3.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.15",
+    "tsx": "4.21.0",
+    "typescript": "5.9.3"
+  }
+}
