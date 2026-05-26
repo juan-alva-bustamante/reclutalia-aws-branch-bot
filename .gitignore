@@ -5,6 +5,7 @@ aws_session.json
 src/data/completed.txt
 src/data/not-found.txt
 *.log
+logs/
 error_*.png
 debug_*.png
 .DS_Store

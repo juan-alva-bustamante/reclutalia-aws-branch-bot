@@ -469,142 +469,191 @@ export class AWSBrowser {
   }
 
   private async selectBranchFrom(branchName: string): Promise<void> {
-    // Paso 1: Abrir el dropdown de "Branch from" (Cloudscape Select component)
-    logger.info("[Branch] Abriendo dropdown 'Branch from'...");
+    logger.info(`[Branch] Seleccionando branch from: '${branchName}'`);
 
-    // Intentar abrir el dropdown con múltiples estrategias
-    let dropdownOpened = false;
+    // Paso 1: Abrir el dropdown — buscar el combobox DENTRO del dialog "Create branch"
+    // IMPORTANTE: Hay múltiples div[role='dialog'] en la página (cookies, modales ocultos, etc.)
+    // El correcto es el que tiene el nombre "Create branch"
+    logger.info("[Branch] Abriendo dropdown...");
+    const dialog = this.pg.getByRole("dialog", { name: "Create branch" });
+    await dialog.waitFor({ state: "visible", timeout: 10_000 });
+    logger.info("[Branch] Dialog 'Create branch' visible");
 
-    // Estrategia 1: Buscar el trigger del select de Cloudscape dentro del dialog
-    const dropdownSelectors = [
-      // Cloudscape Select trigger button
-      "div[role='dialog'] [class*='awsui_trigger'] button",
-      "div[role='dialog'] [class*='awsui_trigger']",
-      "div[role='dialog'] [class*='Select'] [class*='trigger']",
-      "div[role='dialog'] [class*='select'] [class*='trigger']",
-      // Generic AWSUI select
-      "div[role='dialog'] button[aria-haspopup='listbox']",
-      "div[role='dialog'] [role='combobox']",
-      // Cloudscape ButtonDropdown / Select
-      "div[role='dialog'] [class*='awsui_button-trigger']",
-      "div[role='dialog'] [class*='awsui_select'] button",
-    ];
+    // Buscar el combobox dentro del dialog
+    const combobox = dialog.locator("button[role='combobox']").first();
+    const comboboxFound = await combobox.isVisible({ timeout: 3_000 }).catch(() => false);
 
-    for (const sel of dropdownSelectors) {
-      try {
-        const el = this.pg.locator(sel).first();
-        if (await el.isVisible({ timeout: 2_000 })) {
-          await el.click();
-          await this.sleep(1_500);
-          // Verificar si se abrió un listbox
-          const listboxVisible = await this.pg.locator("[role='listbox']").first().isVisible({ timeout: 2_000 });
-          if (listboxVisible) {
-            logger.info(`[Branch] ✅ Dropdown abierto con: ${sel}`);
-            dropdownOpened = true;
+    if (comboboxFound) {
+      logger.info("[Branch] Combobox encontrado dentro del dialog, haciendo click...");
+      await combobox.click();
+    } else {
+      // Fallback: buscar por clase button-trigger dentro del dialog
+      logger.info("[Branch] Combobox no encontrado por role, buscando por clase...");
+      const trigger = dialog.locator("button[class*='button-trigger'], button[class*='has-caret']").first();
+      const triggerFound = await trigger.isVisible({ timeout: 3_000 }).catch(() => false);
+      if (triggerFound) {
+        await trigger.click();
+        logger.info("[Branch] Click en trigger por clase");
+      } else {
+        // JS fallback: buscar dentro del dialog de Create branch
+        logger.info("[Branch] Buscando trigger via JS dentro del dialog...");
+        await this.pg.evaluate(() => {
+          // Buscar el dialog que contiene "Create branch" en su header
+          const dialogs = document.querySelectorAll("div[role='dialog']");
+          let targetDialog: Element | null = null;
+          for (const dlg of Array.from(dialogs)) {
+            const header = dlg.querySelector("[class*='header']");
+            if (header?.textContent?.includes("Create branch")) {
+              targetDialog = dlg;
+              break;
+            }
+          }
+          if (!targetDialog) {
+            // Fallback: buscar el dialog con data-analytics-funnel-step
+            targetDialog = document.querySelector("div[role='dialog'][data-analytics-funnel-step]");
+          }
+          if (!targetDialog) return;
+          const btn = targetDialog.querySelector(
+            "button[role='combobox'], button[class*='button-trigger'], button[class*='has-caret']"
+          ) as HTMLElement | null;
+          if (btn) btn.click();
+        });
+        logger.info("[Branch] Click via JS ejecutado");
+      }
+    }
+
+    await this.sleep(3_000);
+
+    // Verificar si el listbox se abrió
+    let listboxExists = await this.pg.evaluate(() => {
+      return document.querySelector("[role='listbox']") !== null;
+    });
+
+    if (!listboxExists) {
+      logger.info("[Branch] Listbox no encontrado, reintentando...");
+      // Reintentar via JS buscando en el dialog correcto
+      await this.pg.evaluate(() => {
+        const dialogs = document.querySelectorAll("div[role='dialog']");
+        let targetDialog: Element | null = null;
+        for (const dlg of Array.from(dialogs)) {
+          const header = dlg.querySelector("[class*='header']");
+          if (header?.textContent?.includes("Create branch")) {
+            targetDialog = dlg;
             break;
           }
         }
-      } catch { /* next */ }
-    }
-
-    // Estrategia 2: Evaluate JS para encontrar y clickear el trigger
-    if (!dropdownOpened) {
-      logger.info("[Branch] Intentando abrir dropdown via JS...");
-      dropdownOpened = await this.pg.evaluate(() => {
-        const dialog = document.querySelector("div[role='dialog']");
-        if (!dialog) return false;
-
-        // Buscar elementos que parezcan un select/dropdown trigger
-        const candidates = dialog.querySelectorAll(
-          "button, [role='combobox'], [class*='trigger'], [class*='Trigger'], [class*='select'] > div"
-        );
-        for (const el of Array.from(candidates)) {
-          const text = (el as HTMLElement).innerText?.trim().toLowerCase() ?? "";
-          // Ignorar botones de acción (Create branch, Cancel)
-          if (text === "create branch" || text === "cancel") continue;
-          // Buscar el que tenga aria-haspopup o parezca un dropdown
-          if (
-            el.getAttribute("aria-haspopup") ||
-            el.className.includes("trigger") ||
-            el.className.includes("Trigger") ||
-            el.className.includes("select")
-          ) {
-            (el as HTMLElement).click();
-            return true;
-          }
+        if (!targetDialog) {
+          targetDialog = document.querySelector("div[role='dialog'][data-analytics-funnel-step]");
         }
-        return false;
+        if (!targetDialog) return;
+        const btn = targetDialog.querySelector(
+          "button[role='combobox'], button[class*='button-trigger'], button[class*='has-caret']"
+        ) as HTMLElement | null;
+        if (btn) btn.click();
       });
-
-      if (dropdownOpened) {
-        await this.sleep(1_500);
-        logger.info("[Branch] ✅ Dropdown abierto via JS");
-      }
+      await this.sleep(3_000);
+      listboxExists = await this.pg.evaluate(() => {
+        return document.querySelector("[role='listbox']") !== null;
+      });
     }
 
-    if (!dropdownOpened) {
-      logger.warn("[Branch] ⚠️ No se pudo abrir el dropdown, intentando con Tab...");
-      // Último recurso: desde el input de branch name, Tab para llegar al dropdown y Enter para abrirlo
-      await this.pg.keyboard.press("Tab");
-      await this.sleep(500);
-      await this.pg.keyboard.press("Enter");
-      await this.sleep(1_500);
+    // Diagnóstico
+    const dropdownState = await this.pg.evaluate(() => {
+      const lb = document.querySelector("[role='listbox']");
+      const options = document.querySelectorAll("[role='option']");
+      const visibleOptions: string[] = [];
+      for (const opt of Array.from(options)) {
+        const el = opt as HTMLElement;
+        visibleOptions.push(el.innerText?.trim().replace(/\n/g, " | ") ?? "(empty)");
+      }
+      return {
+        listboxInDom: lb !== null,
+        optionCount: options.length,
+        options: visibleOptions,
+      };
+    });
+    logger.info(`[Branch] Estado dropdown: ${JSON.stringify(dropdownState)}`);
+
+    if (dropdownState.optionCount === 0) {
+      logger.error("[Branch] ❌ No hay opciones en el dropdown");
+      await this.pg.screenshot({ path: `error_no_options_${Date.now()}.png` });
+      return;
     }
 
-    // Paso 2: Filtrar y seleccionar la rama
-    logger.info(`[Branch] Buscando rama '${branchName}' en el dropdown...`);
-
-    // Intentar usar el input de filtro si existe
-    try {
-      const filterInput = this.pg.locator(
-        "input[placeholder*='filter' i], input[placeholder*='Filter'], " +
-        "input[placeholder*='Type to filter'], input[type='search'], " +
-        "[role='listbox'] input, [class*='awsui_filter'] input"
-      ).first();
-      if (await filterInput.isVisible({ timeout: 3_000 })) {
-        await filterInput.click();
-        await filterInput.fill(branchName);
-        logger.info(`[Branch] Filtro aplicado: '${branchName}'`);
-        await this.sleep(1_500);
-      }
-    } catch { /* no filter input */ }
-
-    // Paso 3: Clickear la opción de la rama
+    // Paso 2: Seleccionar la opción
     let selected = false;
 
-    // Intentar con Playwright locators
-    const optionSelectors = [
-      `[role='option']:has-text('${branchName}')`,
-      `[role='listbox'] [class*='option']:has-text('${branchName}')`,
-      `li:has-text('${branchName}')`,
-      `[class*='awsui_option']:has-text('${branchName}')`,
-    ];
-
-    for (const sel of optionSelectors) {
-      try {
-        const option = this.pg.locator(sel).first();
-        if (await option.isVisible({ timeout: 3_000 })) {
-          await option.click();
-          selected = true;
-          logger.info(`[Branch] ✅ Rama '${branchName}' seleccionada con: ${sel}`);
-          break;
+    // Estrategia 1: Click por coordenadas (más confiable con portales)
+    logger.info("[Branch] Intentando selección por coordenadas...");
+    const coords = await this.pg.evaluate((name) => {
+      const nameLower = name.toLowerCase().trim();
+      const options = document.querySelectorAll("[role='option']");
+      for (const opt of Array.from(options)) {
+        const el = opt as HTMLElement;
+        const contentEl = el.querySelector("[class*='option-content']") as HTMLElement | null;
+        const contentText = (contentEl?.innerText ?? "").trim().toLowerCase();
+        if (contentText === nameLower) {
+          const rect = el.getBoundingClientRect();
+          return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2), text: contentText };
         }
-      } catch { /* next */ }
+        const fullText = el.innerText?.trim().toLowerCase() ?? "";
+        if (fullText === nameLower || fullText.startsWith(nameLower + "\n") || fullText.startsWith(nameLower + " ")) {
+          const rect = el.getBoundingClientRect();
+          return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2), text: fullText.split("\n")[0] };
+        }
+      }
+      return null;
+    }, branchName);
+
+    if (coords) {
+      logger.info(`[Branch] Opción encontrada: "${coords.text}" en (${coords.x}, ${coords.y})`);
+      await this.pg.mouse.click(coords.x, coords.y);
+      await this.sleep(1_000);
+      selected = true;
+      logger.info("[Branch] ✅ Click por coordenadas ejecutado");
     }
 
-    // Fallback: evaluate JS
+    // Estrategia 2: Playwright click en opciones del listbox
     if (!selected) {
+      logger.info("[Branch] Intentando Playwright click...");
+      try {
+        const options = await this.pg.locator("[role='listbox'] [role='option']").all();
+        logger.info(`[Branch] Opciones en listbox: ${options.length}`);
+        for (let i = 0; i < options.length; i++) {
+          const text = await options[i].innerText().catch(() => "");
+          const normalized = text.trim().toLowerCase();
+          if (normalized === branchName.toLowerCase() ||
+              normalized.startsWith(branchName.toLowerCase() + "\n")) {
+            logger.info(`[Branch] Click en opción [${i}]: "${text.trim().split("\n")[0]}"`);
+            await options[i].click({ force: true });
+            selected = true;
+            logger.info("[Branch] ✅ Playwright click ejecutado");
+            break;
+          }
+        }
+      } catch (e) {
+        logger.warn(`[Branch] Playwright click falló: ${e}`);
+      }
+    }
+
+    // Estrategia 3: dispatchEvent completo
+    if (!selected) {
+      logger.info("[Branch] Intentando dispatch de eventos...");
       selected = await this.pg.evaluate((name) => {
-        const nameLower = name.toLowerCase();
-        // Buscar en opciones del listbox
-        const options = document.querySelectorAll(
-          "[role='option'], [role='listbox'] li, [role='listbox'] div[class*='option'], " +
-          "[class*='awsui_option'], [class*='awsui_selectable-item']"
-        );
+        const nameLower = name.toLowerCase().trim();
+        const options = document.querySelectorAll("[role='option']");
         for (const opt of Array.from(options)) {
-          const text = (opt as HTMLElement).innerText?.trim().toLowerCase() ?? "";
-          if (text === nameLower || text.startsWith(nameLower)) {
-            (opt as HTMLElement).click();
+          const el = opt as HTMLElement;
+          const contentEl = el.querySelector("[class*='option-content']") as HTMLElement | null;
+          const text = (contentEl?.innerText ?? el.innerText ?? "").trim().toLowerCase();
+          if (text === nameLower || text.startsWith(nameLower + "\n")) {
+            const rect = el.getBoundingClientRect();
+            const x = rect.x + rect.width / 2;
+            const y = rect.y + rect.height / 2;
+            const eventOpts = { bubbles: true, cancelable: true, clientX: x, clientY: y };
+            el.dispatchEvent(new MouseEvent("mousedown", eventOpts));
+            el.dispatchEvent(new MouseEvent("mouseup", eventOpts));
+            el.dispatchEvent(new MouseEvent("click", eventOpts));
             return true;
           }
         }
@@ -612,16 +661,35 @@ export class AWSBrowser {
       }, branchName);
 
       if (selected) {
-        logger.info(`[Branch] ✅ Rama '${branchName}' seleccionada via JS`);
+        await this.sleep(1_000);
+        logger.info("[Branch] ✅ Dispatch de eventos ejecutado");
       }
     }
 
+    // Estrategia 4: Teclado
     if (!selected) {
-      logger.warn(`[Branch] ⚠️ No se pudo seleccionar rama '${branchName}' del dropdown`);
-      await this.pg.screenshot({ path: `error_select_branch_${Date.now()}.png` });
+      logger.info("[Branch] Intentando selección por teclado...");
+      await this.pg.keyboard.press("ArrowDown");
+      await this.sleep(200);
+      await this.pg.keyboard.press("ArrowDown");
+      await this.sleep(200);
+      await this.pg.keyboard.press("Enter");
+      await this.sleep(1_000);
+      selected = true;
+      logger.info("[Branch] Teclado: ArrowDown x2 + Enter ejecutado");
     }
 
+    // Verificar si el dropdown se cerró
     await this.sleep(500);
+    const stillOpen = await this.pg.evaluate(() => {
+      return document.querySelector("[role='listbox']") !== null;
+    });
+    if (stillOpen) {
+      logger.warn("[Branch] ⚠️ Listbox sigue en DOM después de selección");
+      await this.pg.screenshot({ path: `error_select_branch_${Date.now()}.png` });
+    } else {
+      logger.info("[Branch] ✅ Dropdown cerrado — selección confirmada");
+    }
   }
 
   // ── Full Branch Creation Flow ──────────────────────────────

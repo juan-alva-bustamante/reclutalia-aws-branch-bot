@@ -1,13 +1,2 @@
-reclutalia-ws-us-hiring-history
-reclutalia-ws-us-sign-buket-document
-reclutalia-ws-ts-user-profile
-reclutalia-ws-us-email-custom
-reclutalia-ws-ts-get-sap-catalogs
-reclutalia-ws-us-sms-sender
-reclutalia-ws-ts-sign-up-owner
-reclutalia-ws-es-internal-profile
-reclutalia-ws-ts-request-kit-documents
-reclutalia-ws-ts-upload-owner-file
-reclutalia-ws-ts-verify-profile
-reclutalia-ws-ts-rank-user-profile
-reclutalia-ws-ts-serve-public-files
+reclutalia-ws-ts-sap-impact
+reclutalia-ws-ts-authorize-jobapplication-authorize
