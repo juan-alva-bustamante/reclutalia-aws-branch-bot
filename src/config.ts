@@ -14,9 +14,7 @@ export const config = {
     password: required("AWS_PASSWORD"),
   },
   roles: {
-    manager:
-      process.env.ROLE_MANAGER_URL ??
-      "https://signin.aws.amazon.com/switchrole?roleName=devops/Manager&account=upax-reclutalia-dev",
+    manager: required("ROLE_MANAGER_URL"),
   },
   branch: {
     name: process.env.BRANCH_NAME ?? "feature/dsi-2026",
